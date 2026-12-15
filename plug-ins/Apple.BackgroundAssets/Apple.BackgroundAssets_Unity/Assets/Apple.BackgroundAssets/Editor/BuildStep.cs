@@ -1,8 +1,11 @@
 using Apple.Core;
 using System.IO;
 using UnityEditor;
-using UnityEditor.iOS.Xcode;
 using UnityEngine;
+
+#if (UNITY_EDITOR_OSX && (UNITY_IOS || UNITY_TVOS || UNITY_STANDALONE_OSX || UNITY_VISIONOS))
+using UnityEditor.iOS.Xcode;
+#endif
 
 namespace Apple.BackgroundAssets {
 	
@@ -34,6 +37,7 @@ namespace Apple.BackgroundAssets {
 				}
 			}
 			
+#if (UNITY_EDITOR_OSX && (UNITY_IOS || UNITY_TVOS || UNITY_STANDALONE_OSX || UNITY_VISIONOS))
 			public override void OnProcessInfoPlist(AppleBuildProfile appleBuildProfile, BuildTarget buildTarget, string generatedProjectPath, PlistDocument infoPlist) {
 				infoPlist.root.SetString(AppGroupIdKey, this.AppGroupId);
 				this.HostingConfiguration.OnProcessInfoPlist(infoPlist);
@@ -198,6 +202,7 @@ struct BackgroundDownloadHandler: ManagedDownloaderExtension { }
 					File.WriteAllText(fullMainInfoPlistPath, mainInfoPlistString);
 				}
 			}
+#endif // (UNITY_EDITOR_OSX && (UNITY_IOS || UNITY_TVOS || UNITY_STANDALONE_OSX || UNITY_VISIONOS))
 			
 		}
 	
