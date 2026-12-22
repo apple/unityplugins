@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using AOT;
 using Apple.Core.Runtime;
 using UnityEngine;
+using UnityEngine.Scripting;
 
 namespace Apple.GameKit
 {
@@ -20,6 +21,7 @@ namespace Apple.GameKit
             Normal = 1
         }
 
+        [Preserve]
         internal GKPlayer(IntPtr pointer) : base(pointer) {}
 
         /// <summary>
@@ -108,12 +110,14 @@ namespace Apple.GameKit
             [DllImport(InteropUtility.DLLName)]
             public static extern string GKPlayer_GetTeamPlayerId(IntPtr pointer);
             [DllImport(InteropUtility.DLLName)]
+            [return: MarshalAs(UnmanagedType.I1)]
             public static extern bool GKPlayer_GetScopedIdsArePersistent(IntPtr pointer);
             [DllImport(InteropUtility.DLLName)]
             public static extern string GKPlayer_GetAlias(IntPtr pointer);
             [DllImport(InteropUtility.DLLName)]
             public static extern string GKPlayer_GetDisplayName(IntPtr pointer);
             [DllImport(InteropUtility.DLLName)]
+            [return: MarshalAs(UnmanagedType.I1)]
             public static extern bool GKPlayer_GetIsInvitable(IntPtr pointer);
             [DllImport(InteropUtility.DLLName)]
             public static extern string GKPlayer_GetGuestIdentifier(IntPtr pointer);

@@ -16,6 +16,9 @@ namespace Apple.GameKit.Multiplayer
         /// <summary>
         /// Handles the event when the local player accepts an invitation from another player.
         /// </summary>
+        /// <remarks>
+        /// Register for this event before calling GKLocalPlayer.Authenticate() to avoid missing events.
+        /// </remarks>
         public static event InviteAcceptedHandler InviteAccepted;
 
         static GKInvite()
@@ -73,6 +76,7 @@ namespace Apple.GameKit.Multiplayer
             [DllImport(InteropUtility.DLLName)]
             public static extern long GKInvite_GetPlayerGroup(IntPtr pointer);
             [DllImport(InteropUtility.DLLName)]
+            [return: MarshalAs(UnmanagedType.I1)]
             public static extern bool GKInvite_GetIsHosted(IntPtr pointer);
         }
     }

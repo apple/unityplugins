@@ -2,7 +2,7 @@
 //  PHASEWrapper.mm
 //  AudioPluginPHASE
 //
-//  Copyright © 2021 Apple Inc. All rights reserved.
+//  Copyright © 2021, 2026 Apple Inc.
 //
 
 #import <PHASE/PHASE.h>
@@ -10,6 +10,11 @@
 
 #include "PHASEWrapper.h"
 #include <mutex>
+
+// For UI application background notifications
+#if !TARGET_OS_OSX
+#include <UIKit/UIApplication.h>
+#endif //!TARGET_OS_OSX
 
 NS_HEADER_AUDIT_BEGIN(nullability)
 
@@ -19,17 +24,22 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     NSMutableDictionary<NSNumber*, PHASESource*>* mSources;
     NSMutableDictionary<NSNumber*, PHASEOccluder*>* mOccluders;
     NSMutableDictionary<NSNumber*, PHASESoundEvent*>* mSoundEvents;
+    NSMutableDictionary<NSNumber*, PHASESoundEvent*>* mSuspendedSoundEvents;
     NSMutableDictionary<NSString*, PHASEMaterial*>* mMaterials;
-
-    // Keep track of the number of sound events playing an sound event asset
+    
+    // Keep track of the number of sound events playing a sound event asset
     // For destruction purposes
     NSMutableDictionary<NSString*, NSNumber*>* mActiveSoundEventAssets;
 
-    // For sound event programatic creation
+    // For sound event programmatic creation
     NSMutableDictionary* mSoundEventNodeDefinitions;
     NSMutableDictionary* mSoundEventMixerDefinitions;
     NSMutableDictionary* mSoundEventMetaParameterDefinitions;
     NSMutableDictionary* mSoundEventMappedMetaParameterDefinitions;
+
+#if TARGET_OS_VISION
+    PHASEObject* mWorldRoot;
+#endif
 }
 
 @end
@@ -44,83 +54,157 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     return wrapper;
 }
 
+#if TARGET_OS_VISION
+static BOOL sUseClientRenderingMode = NO;
+
++ (void)setUseClientRenderingMode:(BOOL)enabled
+{
+    sUseClientRenderingMode = enabled;
+}
+#endif
+
+- (PHASEObject*)root
+{
+#if TARGET_OS_VISION
+    return mWorldRoot;
+#else
+    return mEngine.rootObject;
+#endif
+}
+
 - (BOOL)isInitialized
 {
     return (nil != mEngine && nil != mListener && mEngine.renderingState == PHASERenderingStateStarted);
 }
 
-#if !TARGET_OS_MAC
+#if !TARGET_OS_OSX
+- (void)pauseSoundEvents
+{
+    NSLog(@"Phase Wrapper: Suspending sound events after application resign active notification");
+    @synchronized(self->mSoundEvents)
+    {
+        // Go through all sound events and suspend / pause the ones that are playing.
+        for(id key in self->mSoundEvents)
+        {
+            PHASESoundEvent* soundevent = [self->mSoundEvents objectForKey:key];
+            if ([soundevent renderingState] == PHASERenderingStateStarted)
+            {
+                [soundevent pause];
+                self->mSuspendedSoundEvents[key] = soundevent;
+            }
+            
+        }
+    }
+}
+
+- (void)resumeSoundEvents {
+    NSLog(@"Phase Wrapper: Resuming sound events after application active notification");
+    @synchronized(self->mSoundEvents)
+    {
+        // Go through all sound events and resume the ones that were suspended.
+        for(id key in self->mSuspendedSoundEvents)
+        {
+            PHASESoundEvent* soundevent = [self->mSuspendedSoundEvents objectForKey:key];
+            [soundevent resume];
+        }
+        
+        // Remove all suspended sound events
+        [self->mSuspendedSoundEvents removeAllObjects];
+    }
+}
+
 - (void)setupAudioSession
 {
     NSError* error = nil;
     
     // Configure the audio session
     AVAudioSession *sessionInstance = [AVAudioSession sharedInstance];
-
+    
     // set the session category to ambient (implicitly sets the session to mix with others)
-    bool success = [sessionInstance setCategory:AVAudioSessionCategoryAmbient error:&error];
+    bool success = [sessionInstance setCategory:AVAudioSessionCategoryAmbient mode:AVAudioSessionModeDefault options:AVAudioSessionCategoryOptionMixWithOthers error:&error];
     if (!success)
     {
-        NSLog(@"Error setting AVAudioSession category! %@\n", [error localizedDescription]);
+        NSLog(@"Phase Wrapper: Error setting AVAudioSession category! %@\n", [error localizedDescription]);
     }
      
-    // add interruption handler
+    // add AVAudioSession interruption handler
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleAudioSessionInterruption:)
                                                  name:AVAudioSessionInterruptionNotification
                                                object:sessionInstance];
     
-    // On visionOS the system automatically virtualizes the output from the window anchor so disable that behavior here.
-    // Note: This plugin currently only supports fully immersive visionOS scenes.
+    // add handler when application goes to the background
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *notification)
+     {
+        [self pauseSoundEvents];
+    }];
+         
+    // add handler when application returns from the background
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *notification)
+     {
+        [self resumeSoundEvents];
+    }];
+    
+    // For fully immersive scenes on visionOS the system automatically virtualizes the output from the window anchor so disable that behavior here.
 #if TARGET_OS_VISION
-    [sessionInstance setIntendedSpatialExperience:AVAudioSessionSpatialExperienceBypassed options:nil error:nil];
+    if (!sUseClientRenderingMode)
+    {
+        [sessionInstance setIntendedSpatialExperience:AVAudioSessionSpatialExperienceBypassed options:nil error:nil];
+    }
 #endif
     
     // activate the audio session
     success = [sessionInstance setActive:YES error:&error];
-    if (!success) NSLog(@"Error setting session active! %@\n", [error localizedDescription]);
+    if (!success) NSLog(@"Phase Wrapper: Error setting session active! %@\n", [error localizedDescription]);
 }
 
 - (void)handleAudioSessionInterruption:(NSNotification *)notification
 {
     UInt8 interruptionType = [[notification.userInfo valueForKey:AVAudioSessionInterruptionTypeKey] intValue];
     
-    NSLog(@"Session interrupted > --- %s ---\n", interruptionType == AVAudioSessionInterruptionTypeBegan ? "Begin Interruption" : "End Interruption");
-    
+    NSLog(@"Phase Wrapper: Session interrupted > --- %s ---\n", interruptionType == AVAudioSessionInterruptionTypeBegan ? "Begin Interruption" : "End Interruption");
+
     if (interruptionType == AVAudioSessionInterruptionTypeBegan)
     {
-        // pause the Phase engine when the interruption comes through
-        [self pause];
+        [self pauseSoundEvents];
     }
     
     if (interruptionType == AVAudioSessionInterruptionTypeEnded)
     {
-        // resume the Phase engine when the interruption ends
-        NSError *error;
-        bool success = [[AVAudioSession sharedInstance] setActive:YES error:&error];
-        if (!success)
-        {
-            NSLog(@"AVAudioSession set active failed with error: %@", [error localizedDescription]);
-        }
-        else
-        {
-            [self start];
-        }
+        [self resumeSoundEvents];
     }
 }
-#endif // !TARGET_OS_MAC
+#endif // !TARGET_OS_OSX
 
 - (id)init
 {
     if (self = [super init])
     {
-#if !TARGET_OS_MAC
+#if !TARGET_OS_OSX
         // Setup the audio session
         [self setupAudioSession];
-#endif // !TARGET_OS_MAC
+#endif //!TARGET_OS_OSX
         
         // Create engine
-        mEngine = [[PHASEEngine alloc] initWithUpdateMode:PHASEUpdateModeManual];
+#if TARGET_OS_VISION
+        if (sUseClientRenderingMode)
+        {
+            if (@available(visionOS 26.0, *))
+            {
+                mEngine = [[PHASEEngine alloc] initWithUpdateMode:PHASEUpdateModeManual renderingMode:PHASERenderingModeClient];
+            }
+        }
+        else
+#endif
+        {
+            mEngine = [[PHASEEngine alloc] initWithUpdateMode:PHASEUpdateModeManual];
+        }
+
+#if TARGET_OS_VISION
+        // Single parent transform for all PHASE objects.
+        mWorldRoot = [[PHASEObject alloc] initWithEngine:mEngine];
+        [mEngine.rootObject addChild:mWorldRoot error:nil];
+#endif
 
         // Create sources dictionary
         mSources = [[NSMutableDictionary<NSNumber*, PHASESource*> alloc] init];
@@ -131,10 +215,13 @@ NS_HEADER_AUDIT_BEGIN(nullability)
         // Create sound events dictionary
         mSoundEvents = [[NSMutableDictionary<NSNumber*, PHASESoundEvent*> alloc] init];
         
+        // Create suspended sound events array
+        mSuspendedSoundEvents = [[NSMutableDictionary<NSNumber*, PHASESoundEvent*> alloc] init];
+        
         // Create materials dictionary
         mMaterials = [[NSMutableDictionary<NSString*, PHASEMaterial*> alloc] init];
 
-        // Creeate active sound event assets tracker dictionary
+        // Create active sound event assets tracker dictionary
         mActiveSoundEventAssets = [[NSMutableDictionary<NSString*, NSNumber*> alloc] init];
 
         // Create sound event nodes dictionary
@@ -146,30 +233,43 @@ NS_HEADER_AUDIT_BEGIN(nullability)
         // Create mapped meta parameters dictionary
         mSoundEventMappedMetaParameterDefinitions = [[NSMutableDictionary alloc] init];
 
-        // Create mixeres dictionary
+        // Create mixers dictionary
         mSoundEventMixerDefinitions = [[NSMutableDictionary alloc] init];
 
         // Set default preset
         [mEngine setDefaultReverbPreset:PHASEReverbPresetMediumRoom];
+        
+        [self createListener];
      
         // On visionOS the default spatialization mode is channels since the system will auto virtualize the output.
         // We've configured the audio session to bypass system spatialization so we can set the mode to binaural.
 #if TARGET_OS_VISION
-        [mEngine setOutputSpatializationMode:PHASESpatializationModeAlwaysUseBinaural];
+        if (!sUseClientRenderingMode)
+        {
+            [mEngine setOutputSpatializationMode:PHASESpatializationModeAlwaysUseBinaural];
+        }
 #endif
         
-        NSLog(@"Engine created successfully.");
+        NSLog(@"Phase Wrapper: Engine created successfully.");
         return self;
     }
 
     return nil;
 }
 
+#if TARGET_OS_VISION
+- (BOOL)setWorldTransform:(simd_float4x4)worldTransform
+{
+    mWorldRoot.transform = worldTransform;
+    return YES;
+}
+#endif
+
 - (BOOL)createListener
 {
     if (mListener != nil)
     {
-        NSLog(@"Listener already exists.");
+        NSLog(@"Phase Wrapper: Listener already exists.");
         return YES;
     }
 
@@ -177,43 +277,59 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     mListener = [[PHASEListener alloc] initWithEngine:mEngine];
     if (mListener == nil)
     {
-        NSLog(@"Failed to create Listener.");
+        NSLog(@"Phase Wrapper: Failed to create Listener.");
         return NO;
     }
 
-    NSError* errorRef = [NSError alloc];
-    const BOOL result = [mEngine.rootObject addChild:mListener error:&errorRef];
+    NSError* errorRef = nil;
+    const BOOL result = [[self root] addChild:mListener error:&errorRef];
     if (!result)
     {
-        NSLog(@"Failed to add listener to the scene %@.", errorRef);
+        NSLog(@"Phase Wrapper: Failed to add listener to the scene %@.", errorRef);
         return NO;
     }
 
-    NSLog(@"Listener created successfully.");
+    NSLog(@"Phase Wrapper: Listener created successfully.");
     return YES;
 }
 
 - (BOOL)setListenerTransform:(simd_float4x4)listenerTransform
 {
-    if (mListener == nil)
+#if TARGET_OS_VISION
+    if (!sUseClientRenderingMode)
     {
-        NSLog(@"Listener does not exist.");
-        return NO;
-    }
+#endif // TARGET_OS_VISION
+        if (mListener == nil)
+        {
+            NSLog(@"Phase Wrapper: Listener does not exist.");
+            return NO;
+        }
 
-    mListener.transform = listenerTransform;
+        mListener.transform = listenerTransform;
+#if TARGET_OS_VISION
+    }
+#endif // TARGET_OS_VISION
+
     return YES;
 }
 
 - (BOOL)setListenerGain:(double)listenerGain
 {
-    if (mListener == nil)
+#if TARGET_OS_VISION
+    if (!sUseClientRenderingMode)
     {
-        NSLog(@"Listener does not exist.");
-        return NO;
-    }
+#endif // TARGET_OS_VISION
+        if (mListener == nil)
+        {
+            NSLog(@"Phase Wrapper: Listener does not exist.");
+            return NO;
+        }
 
-    mListener.gain = listenerGain;
+        mListener.gain = listenerGain;
+#if TARGET_OS_VISION
+    }
+#endif // TARGET_OS_VISION
+
     return YES;
 }
 
@@ -221,7 +337,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
 {
     if (mListener == nil)
     {
-        NSLog(@"Listener does not exist.");
+        NSLog(@"Phase Wrapper: Listener does not exist.");
         return 0.f;
     }
 
@@ -232,7 +348,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
 {
     if (mListener == nil)
     {
-        NSLog(@"Listener does not exist.");
+        NSLog(@"Phase Wrapper: Listener does not exist.");
         return false;
     }
     
@@ -251,7 +367,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
 #endif
     
-    NSLog(@"Listener head-tracking is only available as of MacOS 15.0, iOS 18.0, tvOS 18.0");
+    NSLog(@"Phase Wrapper: Listener head-tracking is only available as of MacOS 15.0, iOS 18.0, tvOS 18.0");
     return false;
 }
 
@@ -259,16 +375,16 @@ NS_HEADER_AUDIT_BEGIN(nullability)
 {
     if (mListener == nil)
     {
-        NSLog(@"Listener does not exist.");
+        NSLog(@"Phase Wrapper: Listener does not exist.");
         return NO;
     }
 
     // Remove from the hierarchy
-    [mEngine.rootObject removeChild:mListener];
+    [[self root] removeChild:mListener];
 
     mListener = nil;
 
-    NSLog(@"Listener destroyed successfully.");
+    NSLog(@"Phase Wrapper: Listener destroyed successfully.");
     return YES;
 }
 
@@ -278,21 +394,21 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASEShape* shape = [[PHASEShape alloc] initWithEngine:mEngine mesh:mesh];
     if (!shape)
     {
-        [NSException raise:@"Node invalid" format:@"Failed to create shape."];
+        [NSException raise:@"Phase Wrapper: Node invalid" format:@"Failed to create shape."];
     }
 
     // Create the source object
     PHASESource* source = [[PHASESource alloc] initWithEngine:mEngine shapes:@[ shape ]];
     if (source == nil)
     {
-        [NSException raise:@"Source invalid" format:@"Failed to create source."];
+        [NSException raise:@"Phase Wrapper: Source invalid" format:@"Failed to create source."];
     }
 
-    NSError* errorRef = [NSError alloc];
-    const BOOL result = [mEngine.rootObject addChild:source error:&errorRef];
+    NSError* errorRef = nil;
+    const BOOL result = [[self root] addChild:source error:&errorRef];
     if (!result)
     {
-        [NSException raise:@"Adding child error" format:@"Failed to add object to scene."];
+        [NSException raise:@"Phase Wrapper: Adding child error" format:@"Failed to add object to scene."];
     }
 
     const int64_t sourceId = reinterpret_cast<int64_t>(source);
@@ -306,14 +422,14 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESource* source = [[PHASESource alloc] initWithEngine:mEngine];
     if (source == nil)
     {
-        [NSException raise:@"Source invalid" format:@"Failed to create source."];
+        [NSException raise:@"Phase Wrapper: Source invalid" format:@"Failed to create source."];
     }
 
-    NSError* errorRef = [NSError alloc];
-    const BOOL result = [mEngine.rootObject addChild:source error:&errorRef];
+    NSError* errorRef = nil;
+    const BOOL result = [[self root] addChild:source error:&errorRef];
     if (!result)
     {
-        [NSException raise:@"Adding child error" format:@"Failed to add object to scene."];
+        [NSException raise:@"Phase Wrapper: Adding child error" format:@"Failed to add object to scene."];
     }
 
     const int64_t sourceId = reinterpret_cast<int64_t>(source);
@@ -327,7 +443,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESource* source = [mSources objectForKey:[NSNumber numberWithLongLong:sourceId]];
     if (source == nil)
     {
-        NSLog(@"Failed to find PHASE Source to set transform on.");
+        NSLog(@"Phase Wrapper: Failed to find PHASE Source to set transform on.");
         return NO;
     }
 
@@ -340,7 +456,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESource* source = [mSources objectForKey:[NSNumber numberWithLongLong:sourceId]];
     if (source == nil)
     {
-        NSLog(@"Failed to find PHASE Source to set gain on.");
+        NSLog(@"Phase Wrapper: Failed to find PHASE Source to set gain on.");
         return NO;
     }
     
@@ -353,7 +469,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESource* source = [mSources objectForKey:[NSNumber numberWithLongLong:sourceId]];
     if (source == nil)
     {
-        NSLog(@"Failed to find PHASE Source to get gain for.");
+        NSLog(@"Phase Wrapper: Failed to find PHASE Source to get gain for.");
         return 0.f;
     }
     
@@ -366,7 +482,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     if (source != nil)
     {
         // Remove from the hierarchy
-        [mEngine.rootObject removeChild:source];
+        [[self root] removeChild:source];
 
         [mSources removeObjectForKey:[NSNumber numberWithLongLong:sourceId]];
 
@@ -376,25 +492,26 @@ NS_HEADER_AUDIT_BEGIN(nullability)
 
 - (int64_t)createOccluderWithMesh:(MDLMesh*)mesh
 {
-    // Create the source node
     PHASEShape* shape = [[PHASEShape alloc] initWithEngine:mEngine mesh:mesh];
     if (!shape)
     {
-        [NSException raise:@"Node invalid" format:@"Failed to create shape."];
+        NSLog(@"Phase Wrapper: Failed to create shape for occluder.");
+        return PHASEInvalidInstanceHandle;
     }
 
-    // Create the source object
     PHASEOccluder* occluder = [[PHASEOccluder alloc] initWithEngine:mEngine shapes:@[ shape ]];
     if (occluder == nil)
     {
-        [NSException raise:@"Occluder invalid" format:@"Failed to create occluder."];
+        NSLog(@"Phase Wrapper: Failed to create occluder.");
+        return PHASEInvalidInstanceHandle;
     }
 
-    NSError* errorRef = [NSError alloc];
-    const BOOL result = [mEngine.rootObject addChild:occluder error:&errorRef];
+    NSError* errorRef = nil;
+    const BOOL result = [[self root] addChild:occluder error:&errorRef];
     if (!result)
     {
-        [NSException raise:@"Adding child error" format:@"Failed to add object to scene."];
+        NSLog(@"Phase Wrapper: Failed to add occluder to scene: %@", errorRef);
+        return PHASEInvalidInstanceHandle;
     }
 
     const int64_t occluderId = reinterpret_cast<int64_t>(occluder);
@@ -423,11 +540,16 @@ NS_HEADER_AUDIT_BEGIN(nullability)
         return NO;
     }
 
-    // Set the material on the occluder
+    PHASEMaterial* material = [mMaterials objectForKey:materialName];
+    if (material == nil)
+    {
+        return NO;
+    }
+
     auto shapeElements = occluder.shapes[0].elements;
     for (PHASEShapeElement* element : shapeElements)
     {
-        element.material = [mMaterials objectForKey:materialName];
+        element.material = material;
     }
 
     return YES;
@@ -439,7 +561,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     if (occluder != nil)
     {
         // Remove from the hierarchy
-        [mEngine.rootObject removeChild:occluder];
+        [[self root] removeChild:occluder];
 
         [mOccluders removeObjectForKey:[NSNumber numberWithLongLong:occluderId]];
 
@@ -476,7 +598,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
 
     if (material == nil)
     {
-        NSLog(@"Failed to create material from preset.");
+        NSLog(@"Phase Wrapper: Failed to create material from preset.");
         return NO;
     }
     [mMaterials setObject:material forKey:name];
@@ -494,6 +616,30 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     [mEngine setDefaultReverbPreset:preset];
 }
 
+- (void)setSceneReverbWithPresetIndex:(int)presetIndex
+{
+    PHASEReverbPreset preset;
+    switch (presetIndex) {
+        case 0:  preset = PHASEReverbPresetNone; break;
+        case 1:  preset = PHASEReverbPresetSmallRoom; break;
+        case 2:  preset = PHASEReverbPresetMediumRoom; break;
+        case 3:  preset = PHASEReverbPresetLargeRoom; break;
+        case 4:  preset = PHASEReverbPresetLargeRoom2; break;
+        case 5:  preset = PHASEReverbPresetMediumChamber; break;
+        case 6:  preset = PHASEReverbPresetLargeChamber; break;
+        case 7:  preset = PHASEReverbPresetMediumHall; break;
+        case 8:  preset = PHASEReverbPresetMediumHall2; break;
+        case 9:  preset = PHASEReverbPresetMediumHall3; break;
+        case 10: preset = PHASEReverbPresetLargeHall; break;
+        case 11: preset = PHASEReverbPresetCathedral; break;
+        default:
+            NSLog(@"Phase Wrapper: Warning: Invalid reverb preset index %d, defaulting to None", presetIndex);
+            preset = PHASEReverbPresetNone;
+            break;
+    }
+    [mEngine setDefaultReverbPreset:preset];
+}
+
 - (BOOL)registerAudioBufferWithData:(NSData*)data identifier:(NSString*)uid audioFormat:(AVAudioFormat*)audioFormat
 {
     NSError* error = nil;
@@ -506,10 +652,10 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     // If we get PHASEAssetErrorAlreadyExists, just return YES.
     if (error && error.code == PHASEAssetErrorAlreadyExists)
     {
-        NSLog(@"Asset %@ already registered with PHASE.", uid);
+        NSLog(@"Phase Wrapper: Asset %@ already registered with PHASE.", uid);
     } else if (error)
     {
-        NSLog(@"Failed to register audio buffer with error %@.", error);
+        NSLog(@"Phase Wrapper: Failed to register audio buffer with error %@.", error);
         return NO;
     }
 
@@ -528,7 +674,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
 
     if (error)
     {
-        NSLog(@"Failed to register audio asset with error %@.", error);
+        NSLog(@"Phase Wrapper: Failed to register audio asset with error %@.", error);
         return NO;
     }
 
@@ -733,7 +879,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
             layoutTag = kAudioChannelLayoutTag_MPEG_7_1_B;
             break;
         default:
-            NSLog(@"Failed to get channel layout tag for unsuported channel layout.");
+            NSLog(@"Phase Wrapper: Failed to get channel layout tag for unsuported channel layout.");
     }
     return layoutTag;
 }
@@ -787,13 +933,13 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESoundEvent* soundEvent = mSoundEvents[[NSNumber numberWithLongLong:instanceId]];
     if (soundEvent == nil)
     {
-        NSLog(@"Error: Failed to retrieve sound event associated with instance %@. Unable to get value for parameter %@", [NSNumber numberWithLongLong: instanceId], parameterName);
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve sound event associated with instance %@. Unable to get value for parameter %@", [NSNumber numberWithLongLong: instanceId], parameterName);
         return 0;
     }
     
     if (soundEvent.metaParameters[parameterName] == nil)
     {
-        NSLog(@"Error: Failed to retrieve meta parameter from sound event associated with instance %@. Unable to get value for parameter %@.", [NSNumber numberWithLongLong: instanceId], parameterName);
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve meta parameter from sound event associated with instance %@. Unable to get value for parameter %@.", [NSNumber numberWithLongLong: instanceId], parameterName);
         return 0;
     }
     
@@ -803,7 +949,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     else
     {
-        NSLog(@"Warning: PHASE API misuse, cannot get class %@ with value of type int.",
+        NSLog(@"Phase Wrapper: Warning: PHASE API misuse, cannot get class %@ with value of type int.",
               [soundEvent.metaParameters[parameterName] class]);
         return 0;
     }
@@ -822,7 +968,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
         PHASENumberMetaParameter* param = (PHASENumberMetaParameter*)soundEvent.metaParameters[parameterName];
         if (intValue < param.minimum || intValue > param.maximum)
         {
-            NSLog(@"Warning: Failed to set value of meta parameter %@ to %@. Value is out of its min/max range of [%@,%@] and will be clamped", parameterName, [NSNumber numberWithInt:intValue], [NSNumber numberWithInt:param.minimum],
+            NSLog(@"Phase Wrapper: Warning: Failed to set value of meta parameter %@ to %@. Value is out of its min/max range of [%@,%@] and will be clamped", parameterName, [NSNumber numberWithInt:intValue], [NSNumber numberWithInt:param.minimum],
                   [NSNumber numberWithInt:param.maximum]);
         }
         
@@ -831,7 +977,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     else
     {
-        NSLog(@"Warning: PHASE API misuse, cannot set class %@ with value of type int.",
+        NSLog(@"Phase Wrapper: Warning: PHASE API misuse, cannot set class %@ with value of type int.",
               [soundEvent.metaParameters[parameterName] class]);
         return NO;
     }
@@ -858,13 +1004,13 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESoundEvent* soundEvent = mSoundEvents[[NSNumber numberWithLongLong:instanceId]];
     if (soundEvent == nil)
     {
-        NSLog(@"Error: Failed to retrieve sound event associated with instance %@. Unable to get value for parameter %@", [NSNumber numberWithLongLong: instanceId], parameterName);
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve sound event associated with instance %@. Unable to get value for parameter %@", [NSNumber numberWithLongLong: instanceId], parameterName);
         return 0;
     }
     
     if (soundEvent.metaParameters[parameterName] == nil)
     {
-        NSLog(@"Error: Failed to retrieve meta parameter from sound event associated with instance %@. Unable to get value for parameter %@.", [NSNumber numberWithLongLong: instanceId], parameterName);
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve meta parameter from sound event associated with instance %@. Unable to get value for parameter %@.", [NSNumber numberWithLongLong: instanceId], parameterName);
         return 0;
     }
     
@@ -874,7 +1020,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     else
     {
-        NSLog(@"Warning: PHASE API misuse, cannot get class %@ with value of type int.",
+        NSLog(@"Phase Wrapper: Warning: PHASE API misuse, cannot get class %@ with value of type int.",
               [soundEvent.metaParameters[parameterName] class]);
         return 0;
     }
@@ -893,7 +1039,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
         PHASENumberMetaParameter* param = (PHASENumberMetaParameter*)soundEvent.metaParameters[parameterName];
         if (doubleValue < param.minimum || doubleValue > param.maximum)
         {
-            NSLog(@"Warning: Failed to set value of meta parameter %@ to %@. Value is out of its min/max range of [%@,%@] and will be clamped.", parameterName, [NSNumber numberWithDouble:doubleValue], [NSNumber numberWithDouble: param.minimum],
+            NSLog(@"Phase Wrapper: Warning: Failed to set value of meta parameter %@ to %@. Value is out of its min/max range of [%@,%@] and will be clamped.", parameterName, [NSNumber numberWithDouble:doubleValue], [NSNumber numberWithDouble: param.minimum],
                   [NSNumber numberWithDouble:param.maximum]);
         }
         
@@ -902,7 +1048,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     else
     {
-        NSLog(@"Warning: PHASE API misuse, cannot set class %@ with value of type double.",
+        NSLog(@"Phase Wrapper: Warning: PHASE API misuse, cannot set class %@ with value of type double.",
               [soundEvent.metaParameters[parameterName] class]);
         return NO;
     }
@@ -927,13 +1073,13 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESoundEvent* soundEvent = mSoundEvents[[NSNumber numberWithLongLong:instanceId]];
     if (soundEvent == nil)
     {
-        NSLog(@"Error: Failed to retrieve sound event associated with instance %@. Unable to get value for parameter %@", [NSNumber numberWithLongLong: instanceId], parameterName);
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve sound event associated with instance %@. Unable to get value for parameter %@", [NSNumber numberWithLongLong: instanceId], parameterName);
         return nil;
     }
     
     if (soundEvent.metaParameters[parameterName] == nil)
     {
-        NSLog(@"Error: Failed to retrieve meta parameter from sound event associated with instance %@. Unable to get value for parameter %@.", [NSNumber numberWithLongLong: instanceId], parameterName);
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve meta parameter from sound event associated with instance %@. Unable to get value for parameter %@.", [NSNumber numberWithLongLong: instanceId], parameterName);
         return nil;
     }
     
@@ -943,7 +1089,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     else
     {
-        NSLog(@"Warning: PHASE API misuse, cannot get class %@ with value of type string.",
+        NSLog(@"Phase Wrapper: Warning: PHASE API misuse, cannot get class %@ with value of type string.",
               [soundEvent.metaParameters[parameterName] class]);
         return nil;
     }
@@ -964,7 +1110,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     else
     {
-        NSLog(@"Warning: PHASE API misuse, cannot set class %@ with value of type string.",
+        NSLog(@"Phase Wrapper: Warning: PHASE API misuse, cannot set class %@ with value of type string.",
               [soundEvent.metaParameters[parameterName] class]);
         return NO;
     }
@@ -982,7 +1128,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     
     if (gainMetaParameter == nil)
     {
-        NSLog(@"Error: Failed to retrieve parameter with id %@, unable to set the parameter on the mixer with id %@.",
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve parameter with id %@, unable to set the parameter on the mixer with id %@.",
               [NSNumber numberWithLongLong:parameterId], [NSNumber numberWithLongLong:mixerId]);
         return NO;
     }
@@ -991,7 +1137,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASEMixerDefinition* mixer = [mSoundEventMixerDefinitions objectForKey:[NSNumber numberWithLongLong:mixerId]];
     if (mixer == nil)
     {
-        NSLog(@"Error: Failed to retrieve mixer with id %@, unable to set parameter with id %@ on the mixer.",
+        NSLog(@"Phase Wrapper: Error: Failed to retrieve mixer with id %@, unable to set parameter with id %@ on the mixer.",
               [NSNumber numberWithLongLong:mixerId], [NSNumber numberWithLongLong:parameterId]);
         return NO;
     }
@@ -1055,7 +1201,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     return mappedMetaParamId;
 }
 
-- (void)destoryMappedMetaParameterWithId:(int64_t)parameterId
+- (void)destroyMappedMetaParameterWithId:(int64_t)parameterId
 {
     [mSoundEventMetaParameterDefinitions removeObjectForKey:[NSNumber numberWithLongLong:parameterId]];
 }
@@ -1103,7 +1249,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
           [mSoundEventMetaParameterDefinitions objectForKey:[NSNumber numberWithLongLong:rateParameterId]];
         if (rateMetaParameter == nil)
         {
-            NSLog(@"Error: Failed to retrieve rate parameter with id %@, unable to set the parameter on the sampler with id %@.",
+            NSLog(@"Phase Wrapper: Error: Failed to retrieve rate parameter with id %@, unable to set the parameter on the sampler with id %@.",
                   [NSNumber numberWithLongLong:rateParameterId], [NSNumber numberWithLongLong: samplerId]);
         }
         else
@@ -1156,7 +1302,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     else
     {
-        [NSException raise:@"Pull stream unavailable" format:@"Pull stream is only available macOS 15.0, iOS 18.0, tvOS 18.0 and visionOS 2.0 and higher."];
+        [NSException raise:@"Pull stream unavailable" format:@"Pull stream is only available macOS 15.0 and higher."];
     }
     return PHASEInvalidInstanceHandle;
 }
@@ -1191,7 +1337,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     return switchId;
 }
 
-- (int64_t)createSoundEventRandomNodeWithEntries:(NSDictionary*)randomEntries
+- (int64_t)createSoundEventRandomNodeWithEntries:(NSDictionary*)randomEntries uniqueSelectionQueueLength:(int64_t)uniqueSelectionQueueLength
 {
     PHASERandomNodeDefinition* randomNode = [[PHASERandomNodeDefinition alloc] init];
     if (randomNode == nil)
@@ -1209,6 +1355,8 @@ NS_HEADER_AUDIT_BEGIN(nullability)
         NSNumber* weight = [randomEntries objectForKey:entry];
         [randomNode addSubtree:node weight:weight];
     }
+    
+    randomNode.uniqueSelectionQueueLength = uniqueSelectionQueueLength;
 
     const int64_t randomId = reinterpret_cast<int64_t>(randomNode);
     [mSoundEventNodeDefinitions setObject:randomNode forKey:[NSNumber numberWithLongLong:randomId]];
@@ -1328,7 +1476,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     PHASESoundEventNodeDefinition* rootNode = [mSoundEventNodeDefinitions objectForKey:[NSNumber numberWithLongLong:rootNodeId]];
     if (rootNode == nil)
     {
-        NSLog(@"Root node not found.");
+        NSLog(@"Phase Wrapper: Root node not found.");
         return NO;
     }
 
@@ -1337,7 +1485,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     [mEngine.assetRegistry registerSoundEventAssetWithRootNode:rootNode identifier:name error:&error];
     if (error)
     {
-        NSLog(@"Failed to register sound event with error %@.", error);
+        NSLog(@"Phase Wrapper: Failed to register sound event with error %@.", error);
         return NO;
     }
 
@@ -1350,7 +1498,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
                                               completion:^(bool success) {
                                                 if (!success)
                                                 {
-                                                    NSLog(@"Failed to unregister SoundEvent with name: %@", name);
+                                                    NSLog(@"Phase Wrapper: Failed to unregister SoundEvent with name: %@", name);
                                                 }
                                               }];
 }
@@ -1397,8 +1545,8 @@ NS_HEADER_AUDIT_BEGIN(nullability)
     }
     if (error != nil)
     {
-        NSLog(@"Error creating sound event: %@", name);
-        NSLog(@"%@", error);
+        NSLog(@"Phase Wrapper: Error creating sound event: %@", name);
+        NSLog(@"Phase Wrapper: %@", error);
     }
     if (soundEvent == nil)
     {
@@ -1411,7 +1559,7 @@ NS_HEADER_AUDIT_BEGIN(nullability)
         if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
             soundEvent.pullStreamNodes[streamName].renderBlock = renderBlock;
         } else {
-            NSLog(@"Pull Stream is only available on macOS 15.0, iOS 18.0, tvOS 18.0 and visionOS 2.0 and higher.");
+            NSLog(@"Phase Wrapper: Pull Stream available only on macOS 15.0 and higher.");
             return PHASEInvalidInstanceHandle;
         }
     }
@@ -1455,11 +1603,11 @@ NS_HEADER_AUDIT_BEGIN(nullability)
 - (BOOL)start
 {
     // Start the engine
-    NSError* startErrorRef = [NSError alloc];
+    NSError* startErrorRef = nil;
     BOOL startErrorRet = [mEngine startAndReturnError:&startErrorRef];
     if (!startErrorRet)
     {
-        NSLog(@"Failed to start PHASEEngine with error %@.", startErrorRef);
+        NSLog(@"Phase Wrapper: Failed to start PHASEEngine with error %@.", startErrorRef);
     }
 
     return startErrorRet;
