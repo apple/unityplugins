@@ -226,6 +226,15 @@ namespace Apple.Core
             }
             #endregion // Finalize Post Process
 
+            #region Sign Mac App
+
+            if (buildTarget == BuildTarget.StandaloneOSX && !AppleNativeLibraryUtility.IsXcodeProjectGeneratedForMac)
+            {
+                ResignMacApp(generatedProjectPath);
+            }
+
+            #endregion // Sign Mac App
+
             // TODO: (122199654) Enhance build summary
             string summaryMessage = "[Apple Unity Plug-ins] Build post process complete.\n"
             + $"Built for config: {(ApplePlugInEnvironment.IsDevelopmentBuild ? "Debug" : "Release")}\n"
@@ -265,6 +274,77 @@ namespace Apple.Core
             }
 
             File.WriteAllText(entitlementsPath, contents);
+        }
+
+        /// <summary>
+        /// Signs a Mac app that Unity built directly, without an Xcode project, again after the post process has changed it.
+        /// </summary>
+        /// <remarks>
+        /// Unity signs the app ad hoc before post process callbacks run. Rewriting Contents/Info.plist and copying libraries
+        /// into Contents/PlugIns afterwards invalidates that signature, and <c>codesign --verify</c> fails on the app.
+        /// The app is signed ad hoc again, keeping the identifier, entitlements, requirements and flags of the old signature.
+        /// An app without a signature is left as it is, and so is one signed with a certificate, which only its owner can sign again.
+        /// </remarks>
+        private static void ResignMacApp(string appPath)
+        {
+            // An executable can carry a signature from the linker alone; only a signed bundle has CodeResources.
+            if (!File.Exists($"{appPath}/Contents/_CodeSignature/CodeResources") || RunCodesign($"--display --verbose=2 \"{appPath}\"", out string signatureInfo) != 0)
+            {
+                LogDevelopmentMessage("ResignMacApp", $"{appPath} is not signed. Skipping.");
+                return;
+            }
+
+            if (!signatureInfo.Contains("Signature=adhoc"))
+            {
+                Debug.LogWarning($"[Apple.Core] {appPath} was signed with a certificate before the Apple plug-in post process changed it. Sign it again before distributing it.");
+                return;
+            }
+
+            // The app can't be signed while code inside it isn't. Libraries copied in after Unity signed the app have
+            // whatever signature they were built with, which can be none.
+            string plugInsPath = $"{appPath}/Contents/PlugIns";
+            if (Directory.Exists(plugInsPath))
+            {
+                foreach (string bundlePath in Directory.GetDirectories(plugInsPath, "*.bundle"))
+                {
+                    if (RunCodesign($"--verify \"{bundlePath}\"", out _) != 0)
+                    {
+                        LogDevelopmentMessage("ResignMacApp", $"Signing {bundlePath} ad hoc.");
+                        if (RunCodesign($"--force --sign - \"{bundlePath}\"", out string bundleOutput) != 0)
+                        {
+                            Debug.LogError($"[Apple.Core] Failed to sign {bundlePath}:\n{bundleOutput}");
+                        }
+                    }
+                }
+            }
+
+            LogDevelopmentMessage("ResignMacApp", $"Signing {appPath} ad hoc.");
+            if (RunCodesign($"--force --sign - --preserve-metadata=identifier,entitlements,requirements,flags,runtime \"{appPath}\"", out string output) != 0)
+            {
+                Debug.LogError($"[Apple.Core] Failed to sign {appPath} again after the Apple plug-in post process changed it:\n{output}");
+            }
+        }
+
+        /// <summary>
+        /// Runs /usr/bin/codesign with the given arguments and returns its exit code. Its output, mostly on stderr, goes to <paramref name="output"/>.
+        /// </summary>
+        private static int RunCodesign(string arguments, out string output)
+        {
+            var startInfo = new System.Diagnostics.ProcessStartInfo("/usr/bin/codesign", arguments)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            using (var process = System.Diagnostics.Process.Start(startInfo))
+            {
+                var stdout = process.StandardOutput.ReadToEndAsync();
+                output = process.StandardError.ReadToEnd() + stdout.Result;
+                process.WaitForExit();
+                return process.ExitCode;
+            }
         }
 
         /// <summary>
